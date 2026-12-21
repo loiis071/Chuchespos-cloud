@@ -59,29 +59,31 @@ import {
   GitBranch,
   History,
   Palette,
-  UserCheck
+  UserCheck,
+  ExternalLink
 } from 'lucide-react';
+import CustomerPortalApp from './CustomerPortal.jsx';
+import {
+  detectStorefrontRoute,
+  resolveStoreOwnerId,
+  buildStorefrontUrl,
+  isCustomerEmail,
+  normalizeCedula,
+  isValidCedula,
+  cedulaToKey
+} from './lib/customerAuth.js';
 
 // ============================================================================
 // CONFIGURACIÓN DE FIREBASE (COMPATIBLE CON CLOUDFLARE PAGES Y VISTA PREVIA)
 // ============================================================================
-const getViteEnv = () => {
-  try {
-    return new Function('return import.meta.env')() || {};
-  } catch (e) {
-    return {};
-  }
-};
-
-const viteEnv = getViteEnv();
-const envFirebaseConfig = viteEnv.VITE_FIREBASE_API_KEY
+const envFirebaseConfig = import.meta.env.VITE_FIREBASE_API_KEY
   ? {
-      apiKey: viteEnv.VITE_FIREBASE_API_KEY,
-      authDomain: viteEnv.VITE_FIREBASE_AUTH_DOMAIN,
-      projectId: viteEnv.VITE_FIREBASE_PROJECT_ID,
-      storageBucket: viteEnv.VITE_FIREBASE_STORAGE_BUCKET,
-      messagingSenderId: viteEnv.VITE_FIREBASE_MESSAGING_SENDER_ID,
-      appId: viteEnv.VITE_FIREBASE_APP_ID
+      apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+      messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+      appId: import.meta.env.VITE_FIREBASE_APP_ID
     }
   : null;
 
@@ -91,7 +93,8 @@ const firebaseConfig =
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
-const appId = typeof __app_id !== 'undefined' ? __app_id : 'chuchepos-prod-v3';
+const appId = import.meta.env.VITE_APP_ID || (typeof __app_id !== 'undefined' ? __app_id : 'chuchepos-prod-v3');
+const CONFIGURED_STORE_OWNER_ID = (import.meta.env.VITE_STORE_OWNER_ID || '').trim();
 
 // ============================================================================
 // GENERADOR DE ILUSTRACIONES PNG/SVG TRANSPARENTES POR CATEGORÍA
@@ -341,7 +344,7 @@ jobs:
           VITE_FIREBASE_PROJECT_ID: \${{ secrets.VITE_FIREBASE_PROJECT_ID }}
           VITE_FIREBASE_STORAGE_BUCKET: \${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
           VITE_FIREBASE_MESSAGING_SENDER_ID: \${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
-          VITE_FIREBASE_APP_ID: \${{ secrets.VITE_FIREBASE_APP_ID }}`,
+          VITE_FIREBASE_APP_ID: \${{ secrets.VITE_FIREBASE_APP_ID }}\n          VITE_STORE_OWNER_ID: \${{ secrets.VITE_STORE_OWNER_ID }}`,
   'README.md': `# ChuchePOS Cloud v3.0
 
 Sistema ERP multi-dispositivo (PC, Tablet y Móvil) para gestión de chucherías, inventario, créditos a 15 días con tasa Euro BCV, trazabilidad de pedidos y cobranzas.`
@@ -500,6 +503,10 @@ export default function App() {
   const [orders, setOrders] = useState([]);
   const [purchases, setPurchases] = useState([]);
 
+  const isStoreRoute = useMemo(() => detectStorefrontRoute(), []);
+  const urlStoreOwnerId = useMemo(() => resolveStoreOwnerId(CONFIGURED_STORE_OWNER_ID), []);
+  const isCustomerUser = isCustomerEmail(user?.email);
+  const workspaceOwnerId = CONFIGURED_STORE_OWNER_ID || user?.uid || '';
   const isAdmin = currentRole === 'Administrador';
   const canViewCosts = isAdmin || Boolean(settings.supervisorCanSeeCosts);
 
@@ -513,7 +520,9 @@ export default function App() {
   const recordAuditEvent = async (action, moduleName, details, activeUser = user, activeRole = currentRole) => {
     if (!activeUser) return;
     try {
-      await addDoc(collection(db, 'artifacts', appId, 'users', activeUser.uid, 'audit_logs'), {
+      if (isCustomerEmail(activeUser.email)) return;
+      const targetOwnerId = CONFIGURED_STORE_OWNER_ID || activeUser.uid;
+      await addDoc(collection(db, 'artifacts', appId, 'users', targetOwnerId, 'audit_logs'), {
         action,
         module: moduleName,
         details,
@@ -532,7 +541,7 @@ export default function App() {
       try {
         if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
           await signInWithCustomToken(auth, __initial_auth_token);
-        } else if (!envFirebaseConfig) {
+        } else if (!envFirebaseConfig && !isStoreRoute) {
           await signInAnonymously(auth);
         }
       } catch (err) {
@@ -550,9 +559,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || isStoreRoute || isCustomerUser) return;
     setSyncStatus('connecting');
-    const base = ['artifacts', appId, 'users', user.uid];
+    const base = ['artifacts', appId, 'users', workspaceOwnerId];
 
     const unsubSettings = onSnapshot(
       doc(db, ...base, 'settings', 'general'),
@@ -626,7 +635,7 @@ export default function App() {
     const next = { ...settings, ...updates };
     setSettings(next);
     try {
-      await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'general'), next, { merge: true });
+      await setDoc(doc(db, 'artifacts', appId, 'users', workspaceOwnerId, 'settings', 'general'), next, { merge: true });
       await recordAuditEvent('CONFIG_UPDATE', 'Configuración', `${logLabel}: ${Object.keys(updates).join(', ')}`);
     } catch (err) {
       console.error(err);
@@ -638,7 +647,7 @@ export default function App() {
     if (user) {
       try {
         await setDoc(
-          doc(db, 'artifacts', appId, 'users', user.uid, 'profiles', user.uid),
+          doc(db, 'artifacts', appId, 'users', workspaceOwnerId, 'profiles', user.uid),
           {
             uid: user.uid,
             email: user.email || 'operador-cloud@chuchepos.ve',
@@ -716,7 +725,7 @@ export default function App() {
         };
         setSettings(next);
         if (user) {
-          await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'general'), next, { merge: true });
+          await setDoc(doc(db, 'artifacts', appId, 'users', workspaceOwnerId, 'settings', 'general'), next, { merge: true });
           await recordAuditEvent('BCV_SYNC', 'Tasas BCV', `USD: ${next.bcvUsd} | EUR: ${next.bcvEur} | Cobro: ${next.billingRate}`);
         }
         if (!silent) {
@@ -746,7 +755,7 @@ export default function App() {
     }
     setImportingExcel(true);
     try {
-      const base = ['artifacts', appId, 'users', user.uid];
+      const base = ['artifacts', appId, 'users', workspaceOwnerId];
       const existingSkus = new Set(products.map((p) => p.sku));
       const existingNames = new Set(customers.map((c) => normalizeText(c.name)));
 
@@ -845,6 +854,27 @@ export default function App() {
         <p className="text-base font-bold tracking-wide">Iniciando ChuchePOS Cloud v3.0...</p>
         <p className="text-xs text-slate-400 mt-1">Conectando base de datos, RBAC/RLS y tasas BCV en vivo</p>
       </div>
+    );
+  }
+
+  if (isStoreRoute || isCustomerUser) {
+    const portalOwnerId = isStoreRoute
+      ? (urlStoreOwnerId || (!isCustomerUser && user ? user.uid : ''))
+      : urlStoreOwnerId;
+    return (
+      <CustomerPortalApp
+        db={db}
+        auth={auth}
+        appId={appId}
+        storeOwnerId={portalOwnerId}
+        user={user}
+        formatBs={formatBs}
+        formatUsd={formatUsd}
+        formatDate={formatDate}
+        normalizeText={normalizeText}
+        getDaysDiff={getDaysDiff}
+        categories={CATEGORIES}
+      />
     );
   }
 
@@ -1119,6 +1149,7 @@ export default function App() {
               settings={settings}
               isAdmin={isAdmin}
               user={user}
+              storeOwnerId={workspaceOwnerId}
               showToast={showToast}
               recordAuditEvent={recordAuditEvent}
             />
@@ -1131,6 +1162,7 @@ export default function App() {
               settings={settings}
               isAdmin={isAdmin}
               user={user}
+              storeOwnerId={workspaceOwnerId}
               showToast={showToast}
               recordAuditEvent={recordAuditEvent}
             />
@@ -1145,6 +1177,7 @@ export default function App() {
               hideCosts={hideCosts}
               setHideCosts={setHideCosts}
               user={user}
+              storeOwnerId={workspaceOwnerId}
               showToast={showToast}
               recordAuditEvent={recordAuditEvent}
             />
@@ -1157,6 +1190,7 @@ export default function App() {
               settings={settings}
               isAdmin={isAdmin}
               user={user}
+              storeOwnerId={workspaceOwnerId}
               showToast={showToast}
               recordAuditEvent={recordAuditEvent}
             />
@@ -1168,6 +1202,7 @@ export default function App() {
               customers={customers}
               settings={settings}
               user={user}
+              storeOwnerId={workspaceOwnerId}
               showToast={showToast}
               recordAuditEvent={recordAuditEvent}
             />
@@ -1183,6 +1218,7 @@ export default function App() {
               teamProfiles={teamProfiles}
               auditLogs={auditLogs}
               user={user}
+              storeOwnerId={workspaceOwnerId}
               showToast={showToast}
               recordAuditEvent={recordAuditEvent}
             />
@@ -1236,7 +1272,7 @@ function AuthScreen({ settings, onLoggedIn }) {
     try {
       const cred = await signInAnonymously(auth);
       await setDoc(
-        doc(db, 'artifacts', appId, 'users', cred.user.uid, 'profiles', cred.user.uid),
+        doc(db, 'artifacts', appId, 'users', CONFIGURED_STORE_OWNER_ID || cred.user.uid, 'profiles', cred.user.uid),
         {
           uid: cred.user.uid,
           email: `${roleName.toLowerCase()}@chuchepos.ve`,
@@ -1263,7 +1299,7 @@ function AuthScreen({ settings, onLoggedIn }) {
         : await signInWithEmailAndPassword(auth, email, password);
 
       await setDoc(
-        doc(db, 'artifacts', appId, 'users', cred.user.uid, 'profiles', cred.user.uid),
+        doc(db, 'artifacts', appId, 'users', CONFIGURED_STORE_OWNER_ID || cred.user.uid, 'profiles', cred.user.uid),
         {
           uid: cred.user.uid,
           email: cred.user.email,
@@ -1768,7 +1804,7 @@ function DashboardBiView({
 // ============================================================================
 // MÓDULO 2: FLUJO TRAZABLE DE PEDIDOS, VENTAS Y COBRANZAS (PIPELINE 4 ESTADOS)
 // ============================================================================
-function OrderPipelineView({ products, customers, orders, settings, isAdmin, user, showToast, recordAuditEvent }) {
+function OrderPipelineView({ products, customers, orders, settings, isAdmin, user, storeOwnerId, showToast, recordAuditEvent }) {
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
 
@@ -1844,7 +1880,7 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
   const handleConfirmParsedOrders = async () => {
     if (!user || parsedOrdersPreview.length === 0) return;
     try {
-      const base = ['artifacts', appId, 'users', user.uid];
+      const base = ['artifacts', appId, 'users', storeOwnerId || user.uid];
       const now = new Date();
       const due15 = new Date(now);
       due15.setDate(due15.getDate() + (settings.defaultCreditDays || 15));
@@ -1886,7 +1922,7 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
   const handleValidateDelivery = async (order) => {
     if (!user) return;
     try {
-      const base = ['artifacts', appId, 'users', user.uid];
+      const base = ['artifacts', appId, 'users', storeOwnerId || user.uid];
       const now = new Date();
       const due15 = new Date(now);
       due15.setDate(due15.getDate() + (order.creditDays || settings.defaultCreditDays || 15));
@@ -1928,7 +1964,7 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
     try {
       const now = new Date();
       const amountBs = Number((reportPayModal.totalUsd * billingRate).toFixed(2));
-      await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'orders', reportPayModal.id), {
+      await updateDoc(doc(db, 'artifacts', appId, 'users', storeOwnerId || user.uid, 'orders', reportPayModal.id), {
         status: 'payment_reported',
         reportedPayment: {
           reference: payRef.trim() || 'S/R',
@@ -1962,7 +1998,7 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
       const amountBs = order.reportedPayment?.amountBs || Number((order.totalUsd * billingRate).toFixed(2));
       const rateUsed = order.reportedPayment?.rateUsed || billingRate;
 
-      await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'orders', order.id), {
+      await updateDoc(doc(db, 'artifacts', appId, 'users', storeOwnerId || user.uid, 'orders', order.id), {
         status: 'paid',
         paidUsd: Number(order.totalUsd),
         paidBs: amountBs,
@@ -1990,7 +2026,7 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
       return;
     }
     try {
-      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'orders', order.id));
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', storeOwnerId || user.uid, 'orders', order.id));
       await recordAuditEvent('ORDER_DELETED', 'Pedidos', `Orden eliminada: ${order.orderNumber}`);
       showToast('Orden eliminada');
     } catch (e) {
@@ -2007,7 +2043,7 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
     }
 
     try {
-      const base = ['artifacts', appId, 'users', user.uid];
+      const base = ['artifacts', appId, 'users', storeOwnerId || user.uid];
       const now = new Date();
       const creditDays = settings.defaultCreditDays || 15;
       const due15 = new Date(now);
@@ -2196,7 +2232,8 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
                         )}
                       </div>
                       <h4 className="font-black text-slate-900 text-base mt-1">{order.customerName}</h4>
-                      <span className="text-[11px] font-mono text-slate-500">CI: {order.customerCedula || 'N/A'}</span>
+                      <span className="text-[11px] font-mono text-slate-500">CI: {order.customerCedula || 'N/A'}{order.customerZone ? ` • ${order.customerZone}` : ''}{order.customerPhone ? ` • ${order.customerPhone}` : ''}</span>
+                      {order.notes && <p className="text-[11px] text-indigo-700 font-semibold mt-0.5">Nota: {order.notes}</p>}
                     </div>
 
                     <div className="text-right">
@@ -2545,7 +2582,7 @@ function OrderPipelineView({ products, customers, orders, settings, isAdmin, use
 // ============================================================================
 // MÓDULO 3: REPOSICIÓN INTELIGENTE POR TICKET FISCAL Y ALIAS DE PROVEEDOR
 // ============================================================================
-function RestockTicketView({ products, purchases, settings, isAdmin, user, showToast, recordAuditEvent }) {
+function RestockTicketView({ products, purchases, settings, isAdmin, user, storeOwnerId, showToast, recordAuditEvent }) {
   const [ticketText, setTicketText] = useState('');
   const [ticketCurrency, setTicketCurrency] = useState('BS');
   const [parsedLines, setParsedLines] = useState([]);
@@ -2599,7 +2636,7 @@ function RestockTicketView({ products, purchases, settings, isAdmin, user, showT
     }
     setSaving(true);
     try {
-      const base = ['artifacts', appId, 'users', user.uid];
+      const base = ['artifacts', appId, 'users', storeOwnerId || user.uid];
       let updatedCount = 0;
 
       for (const line of parsedLines) {
@@ -2774,7 +2811,7 @@ function RestockTicketView({ products, purchases, settings, isAdmin, user, showT
 // ============================================================================
 // MÓDULO 4: FICHAS TÉCNICAS DE PRODUCTOS (CATÁLOGO MAESTRO + MODO PRIVADO)
 // ============================================================================
-function ProductSheetsView({ products, settings, canViewCosts, isAdmin, hideCosts, setHideCosts, user, showToast, recordAuditEvent }) {
+function ProductSheetsView({ products, settings, canViewCosts, isAdmin, hideCosts, setHideCosts, user, storeOwnerId, showToast, recordAuditEvent }) {
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('Todas');
   const [modalOpen, setModalOpen] = useState(false);
@@ -2870,11 +2907,11 @@ function ProductSheetsView({ products, settings, canViewCosts, isAdmin, hideCost
       };
 
       if (editingProd) {
-        await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'products', editingProd.id), payload);
+        await updateDoc(doc(db, 'artifacts', appId, 'users', storeOwnerId || user.uid, 'products', editingProd.id), payload);
         await recordAuditEvent('PRODUCT_UPDATE', 'Productos', `Ficha actualizada: ${payload.sku} (${payload.name})`);
         showToast('Ficha de producto actualizada');
       } else {
-        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'products'), {
+        await addDoc(collection(db, 'artifacts', appId, 'users', storeOwnerId || user.uid, 'products'), {
           ...payload,
           createdAt: new Date().toISOString()
         });
@@ -3196,7 +3233,7 @@ function ProductSheetsView({ products, settings, canViewCosts, isAdmin, hideCost
 // ============================================================================
 // MÓDULO 5: EXPEDIENTE 360° DE CLIENTES (CÉDULA COMO CÓDIGO ÚNICO)
 // ============================================================================
-function Customers360View({ customers, orders, settings, user, showToast }) {
+function Customers360View({ customers, orders, settings, user, storeOwnerId, showToast }) {
   const [search, setSearch] = useState('');
   const [onlyDebtors, setOnlyDebtors] = useState(false);
   const [selectedCustomer, setSelectedCustomer] = useState(null);
@@ -3270,13 +3307,14 @@ function Customers360View({ customers, orders, settings, user, showToast }) {
   const handleCreateCustomer = async (e) => {
     e.preventDefault();
     if (!user || !newForm.cedula.trim() || !newForm.name.trim()) return;
-    const cleanCi = newForm.cedula.trim().toUpperCase();
-    if (customers.some((c) => normalizeText(c.cedula) === normalizeText(cleanCi))) {
+    const cleanCi = normalizeCedula(newForm.cedula);
+    if (customers.some((c) => normalizeCedula(c.cedula) === cleanCi)) {
       showToast('Ya existe un cliente registrado con esta Cédula', 'error');
       return;
     }
     try {
-      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'customers'), {
+      const owner = storeOwnerId || user.uid;
+      const createdRef = await addDoc(collection(db, 'artifacts', appId, 'users', owner, 'customers'), {
         cedula: cleanCi,
         name: newForm.name.trim().toUpperCase(),
         phone: newForm.phone.trim(),
@@ -3284,6 +3322,14 @@ function Customers360View({ customers, orders, settings, user, showToast }) {
         creditLimitUsd: Number(newForm.creditLimitUsd) || 30,
         createdAt: new Date().toISOString()
       });
+      if (isValidCedula(cleanCi)) {
+        await setDoc(doc(db, 'artifacts', appId, 'users', owner, 'customer_cedula_index', cedulaToKey(cleanCi)), {
+          cedula: cleanCi,
+          customerDocId: createdRef.id,
+          authUid: '',
+          updatedAt: new Date().toISOString()
+        }, { merge: true }).catch(() => {});
+      }
       showToast('Cliente registrado con Cédula única');
       setShowNewModal(false);
       setNewForm({ cedula: '', name: '', phone: '', zone: 'P3', creditLimitUsd: 30 });
@@ -3295,10 +3341,19 @@ function Customers360View({ customers, orders, settings, user, showToast }) {
   const handleUpdateCedula = async () => {
     if (!user || !selectedCustomer || !cedulaInput.trim()) return;
     try {
-      const cleanCi = cedulaInput.trim().toUpperCase();
-      await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'customers', selectedCustomer.id), {
+      const cleanCi = normalizeCedula(cedulaInput);
+      const owner = storeOwnerId || user.uid;
+      await updateDoc(doc(db, 'artifacts', appId, 'users', owner, 'customers', selectedCustomer.id), {
         cedula: cleanCi
       });
+      if (isValidCedula(cleanCi)) {
+        await setDoc(doc(db, 'artifacts', appId, 'users', owner, 'customer_cedula_index', cedulaToKey(cleanCi)), {
+          cedula: cleanCi,
+          customerDocId: selectedCustomer.id,
+          authUid: selectedCustomer.authUid || '',
+          updatedAt: new Date().toISOString()
+        }, { merge: true }).catch(() => {});
+      }
       setSelectedCustomer((prev) => ({ ...prev, cedula: cleanCi }));
       setEditingCedula(false);
       showToast('Cédula actualizada');
@@ -3358,6 +3413,9 @@ function Customers360View({ customers, orders, settings, user, showToast }) {
                       {c.cedula}
                     </span>
                     <span className="text-[10px] font-semibold text-slate-400">{c.zone}</span>
+                    {c.authUid && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">Cuenta Web</span>
+                    )}
                   </div>
                   <p className="font-extrabold text-slate-900 text-sm mt-1 truncate">{c.name}</p>
                 </div>
@@ -3578,7 +3636,7 @@ function Customers360View({ customers, orders, settings, user, showToast }) {
 // ============================================================================
 // MÓDULO 6: TIENDA E-COMMERCE ESTANDARIZADA PARA CLIENTES FINALES
 // ============================================================================
-function StorefrontCatalogView({ products, customers, settings, user, showToast, recordAuditEvent }) {
+function StorefrontCatalogView({ products, customers, settings, user, storeOwnerId, showToast, recordAuditEvent }) {
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('Todas');
   const [cart, setCart] = useState([]);
@@ -3625,7 +3683,7 @@ function StorefrontCatalogView({ products, customers, settings, user, showToast,
     if (!user || cart.length === 0 || !customerName.trim()) return;
     setSubmitting(true);
     try {
-      const base = ['artifacts', appId, 'users', user.uid];
+      const base = ['artifacts', appId, 'users', storeOwnerId || user.uid];
       const now = new Date();
       const due15 = new Date(now);
       due15.setDate(due15.getDate() + (settings.defaultCreditDays || 15));
@@ -3673,9 +3731,38 @@ function StorefrontCatalogView({ products, customers, settings, user, showToast,
     }
   };
 
+  const publicStoreUrl = buildStorefrontUrl(storeOwnerId || user?.uid || '', CONFIGURED_STORE_OWNER_ID);
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      <div className="lg:col-span-8 space-y-4">
+    <div className="space-y-4">
+      <div className="bg-slate-900 text-white rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-slate-800">
+        <div className="min-w-0">
+          <p className="text-xs font-extrabold text-emerald-400">Enlace de tienda pública (login con cédula y contraseña)</p>
+          <p className="text-xs font-mono text-slate-300 truncate mt-0.5">{publicStoreUrl}</p>
+        </div>
+        <div className="flex flex-wrap gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard.writeText(publicStoreUrl);
+              showToast('Enlace de tienda copiado');
+            }}
+            className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" /> Copiar enlace
+          </button>
+          <a
+            href={publicStoreUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center gap-1.5"
+          >
+            <ExternalLink className="w-3.5 h-3.5" /> Abrir vista cliente
+          </a>
+        </div>
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-8 space-y-4">
         <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row gap-2.5">
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -3822,6 +3909,7 @@ function StorefrontCatalogView({ products, customers, settings, user, showToast,
           </button>
         </form>
       </div>
+      </div>
     </div>
   );
 }
@@ -3836,6 +3924,7 @@ function SettingsSecurityGitHubView({
   onSwitchRole,
   isAdmin,
   auditLogs,
+  storeOwnerId,
   showToast
 }) {
   const [subTab, setSubTab] = useState('visual');
@@ -4287,6 +4376,20 @@ function SettingsSecurityGitHubView({
               className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Copy className="w-3.5 h-3.5 text-emerald-400" /> Copiar {selectedGhFile}
+            </button>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0 text-xs">
+              <span className="font-extrabold text-slate-800 block">VITE_STORE_OWNER_ID (para compartir catálogo con clientes)</span>
+              <code className="font-mono text-indigo-700 break-all">{storeOwnerId || 'No disponible'}</code>
+            </div>
+            <button
+              type="button"
+              onClick={() => copyText(storeOwnerId || '', 'UID de tienda')}
+              className="px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Copy className="w-3.5 h-3.5 text-emerald-400" /> Copiar UID
             </button>
           </div>
 
