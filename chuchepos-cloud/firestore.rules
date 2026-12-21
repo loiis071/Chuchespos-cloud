@@ -1,0 +1,146 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isCustomerToken() {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.matches('.*@clientes\\.chuchepos\\.local$');
+    }
+
+    function getUserRole(ownerId) {
+      return exists(/databases/$(database)/documents/artifacts/$(appId)/users/$(ownerId)/profiles/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/artifacts/$(appId)/users/$(ownerId)/profiles/$(request.auth.uid)).data.role
+        : '';
+    }
+
+    function isAdmin(ownerId) {
+      return isSignedIn() && !isCustomerToken() && (
+        request.auth.uid == ownerId ||
+        getUserRole(ownerId) == 'Administrador'
+      );
+    }
+
+    function isSupervisorOrAdmin(ownerId) {
+      return isSignedIn() && !isCustomerToken() && (
+        isAdmin(ownerId) ||
+        getUserRole(ownerId) == 'Supervisor'
+      );
+    }
+
+    function customerCedulaMatchesToken(cedula) {
+      return isCustomerToken() &&
+        cedula != null &&
+        (cedula.lower().replace('-', '').replace(' ', '') + '@clientes.chuchepos.local') == request.auth.token.email.lower();
+    }
+
+    match /artifacts/{appId}/users/{ownerId} {
+
+      match /settings/{docId} {
+        allow read: if isSupervisorOrAdmin(ownerId) || (isCustomerToken() && docId == 'general');
+        allow write: if isAdmin(ownerId);
+      }
+
+      match /profiles/{profileId} {
+        allow read: if isSupervisorOrAdmin(ownerId);
+        allow write: if isAdmin(ownerId);
+      }
+
+      match /audit_logs/{logId} {
+        allow read, create: if isSupervisorOrAdmin(ownerId);
+        allow update, delete: if false;
+      }
+
+      match /products/{productId} {
+        allow read: if isSupervisorOrAdmin(ownerId) || isCustomerToken();
+        allow create, delete: if isAdmin(ownerId);
+        allow update: if isAdmin(ownerId) || (
+          isSupervisorOrAdmin(ownerId) &&
+          request.resource.data.costUsd == resource.data.costUsd
+        );
+      }
+
+      match /customer_accounts/{accountUid} {
+        allow read: if isSupervisorOrAdmin(ownerId) || (isCustomerToken() && request.auth.uid == accountUid);
+        allow create, update: if isAdmin(ownerId) || (
+          isCustomerToken() &&
+          request.auth.uid == accountUid &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.role == 'Cliente' &&
+          customerCedulaMatchesToken(request.resource.data.cedula)
+        );
+        allow delete: if isAdmin(ownerId);
+      }
+
+      match /customer_cedula_index/{cedulaKey} {
+        allow get: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() &&
+          (cedulaKey.lower() + '@clientes.chuchepos.local') == request.auth.token.email.lower()
+        );
+        allow list: if isSupervisorOrAdmin(ownerId);
+        allow create, update: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() &&
+          (cedulaKey.lower() + '@clientes.chuchepos.local') == request.auth.token.email.lower() &&
+          request.resource.data.authUid == request.auth.uid &&
+          (!exists(/databases/$(database)/documents/artifacts/$(appId)/users/$(ownerId)/customer_cedula_index/$(cedulaKey)) ||
+            !('authUid' in resource.data) ||
+            resource.data.authUid == null ||
+            resource.data.authUid == '' ||
+            resource.data.authUid == request.auth.uid)
+        );
+        allow delete: if isAdmin(ownerId);
+      }
+
+      match /customers/{customerId} {
+        allow get: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() && (
+            resource.data.authUid == request.auth.uid ||
+            customerCedulaMatchesToken(resource.data.cedula)
+          )
+        );
+        allow list: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() && resource.data.authUid == request.auth.uid
+        );
+        allow create: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() &&
+          request.resource.data.authUid == request.auth.uid &&
+          customerCedulaMatchesToken(request.resource.data.cedula)
+        );
+        allow update: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() &&
+          request.resource.data.authUid == request.auth.uid &&
+          customerCedulaMatchesToken(resource.data.cedula) &&
+          (!('authUid' in resource.data) ||
+            resource.data.authUid == null ||
+            resource.data.authUid == '' ||
+            resource.data.authUid == request.auth.uid) &&
+          request.resource.data.creditLimitUsd == resource.data.creditLimitUsd
+        );
+        allow delete: if isAdmin(ownerId);
+      }
+
+      match /orders/{orderId} {
+        allow read: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() && resource.data.customerAuthUid == request.auth.uid
+        );
+        allow create: if isSupervisorOrAdmin(ownerId) || (
+          isCustomerToken() &&
+          request.resource.data.customerAuthUid == request.auth.uid &&
+          request.resource.data.status == 'received' &&
+          request.resource.data.paidUsd == 0
+        );
+        allow update: if isSupervisorOrAdmin(ownerId);
+        allow delete: if isAdmin(ownerId);
+      }
+
+      match /purchases/{purchaseId} {
+        allow read, create, update: if isSupervisorOrAdmin(ownerId);
+        allow delete: if isAdmin(ownerId);
+      }
+    }
+  }
+}
